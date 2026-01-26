@@ -1,0 +1,1 @@
+ALTER TABLE submissions ADD COLUMN student_id TEXT;
