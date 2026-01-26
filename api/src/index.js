@@ -1514,7 +1514,7 @@ if (
 
       try {
         const { results } = await env.DB.prepare(
-          "SELECT id, name, class FROM students ORDER BY class, id"
+          "SELECT id, name, class FROM students ORDER BY class, LENGTH(id), id"
         ).all();
         return json({ success: true, students: results || [] }, 200);
       } catch (e) {
