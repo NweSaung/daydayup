@@ -7,7 +7,7 @@ const decoder = new TextDecoder();
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, POST, OPTIONS, HEAD",
+  "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS, HEAD",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
@@ -1238,6 +1238,51 @@ if (
         }
 
         return new Response(JSON.stringify(payload), { status: 200, headers });
+      } catch (e) {
+        return json({ error: e?.message || "Server error" }, 500);
+      }
+    }
+
+    if (
+      request.method === "DELETE" &&
+      url.pathname.startsWith("/submissions/")
+    ) {
+      const auth = await authenticate(request, env);
+      if (!auth || auth.role !== "teacher") {
+        return json({ error: "Unauthorized" }, 401);
+      }
+
+      const idRaw = url.pathname.slice("/submissions/".length);
+      const submissionId = Number(idRaw);
+      if (!idRaw || !Number.isFinite(submissionId)) {
+        return json({ error: "Invalid submission id" }, 400);
+      }
+
+      try {
+        const submission = await env.DB.prepare(
+          "SELECT id, key FROM submissions WHERE id = ?"
+        )
+          .bind(submissionId)
+          .first();
+
+        if (!submission) {
+          return json({ error: "Not found" }, 404);
+        }
+
+        const key = typeof submission.key === "string" ? submission.key : "";
+        if (key) {
+          await env.BUCKET.delete(key);
+        }
+
+        const result = await env.DB.prepare("DELETE FROM submissions WHERE id = ?")
+          .bind(submissionId)
+          .run();
+
+        if (!result?.changes) {
+          return json({ error: "Not found" }, 404);
+        }
+
+        return json({ ok: true }, 200);
       } catch (e) {
         return json({ error: e?.message || "Server error" }, 500);
       }
