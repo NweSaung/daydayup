@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<body>
+<h1>Seed Students Database</h1>
+<button onclick="seedDatabase()">Click to Seed Database</button>
+<pre id="result"></pre>
+
+<script>
+async function seedDatabase() {
+  try {
+    const response = await fetch('https://api.zzj611.workers.dev/teacher/admin/seed-students', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        confirm: 'SEED-STUDENTS'
+      })
+    });
+    const data = await response.json();
+    document.getElementById('result').textContent = JSON.stringify(data, null, 2);
+  } catch (error) {
+    document.getElementById('result').textContent = 'Error: ' + error.message;
+  }
+}
+</script>
+</body>
+</html>
