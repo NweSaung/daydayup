@@ -326,6 +326,67 @@ function resolveDisplayStudent(student, filename) {
   return studentRaw;
 }
 
+async function ensureTravelJournalTables(env) {
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS travel_journal_entries (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NULL, source_type TEXT NOT NULL, transcript TEXT NOT NULL, raw_text TEXT NULL, created_at TEXT NOT NULL)"
+  ).run();
+  await env.DB.prepare(
+    "CREATE TABLE IF NOT EXISTS travel_journal_categories (id INTEGER PRIMARY KEY AUTOINCREMENT, entry_id INTEGER NOT NULL, category TEXT NOT NULL, detail TEXT NOT NULL)"
+  ).run();
+}
+
+async function transcribeAudioIfPossible(env, audioFile) {
+  if (!audioFile || typeof audioFile === "string") {
+    return { transcript: "", usedAI: false };
+  }
+
+  if (!env.AI || typeof env.AI.run !== "function") {
+    return {
+      transcript: "",
+      usedAI: false,
+      error: "AI binding is not configured for audio transcription",
+    };
+  }
+
+  const audioBytes = new Uint8Array(await audioFile.arrayBuffer());
+  const result = await env.AI.run("@cf/openai/whisper", {
+    audio: [...audioBytes],
+  });
+  const transcript = typeof result?.text === "string" ? result.text.trim() : "";
+  return { transcript, usedAI: true };
+}
+
+function categorizeTranscript(transcript) {
+  const keywordGroups = [
+    { category: "transport", keywords: ["taxi", "bus", "train", "flight", "airport", "metro", "ride"] },
+    { category: "food", keywords: ["eat", "restaurant", "breakfast", "lunch", "dinner", "coffee", "snack"] },
+    { category: "lodging", keywords: ["hotel", "check in", "check-in", "hostel", "bnb", "room"] },
+    { category: "activities", keywords: ["visit", "walk", "museum", "beach", "hike", "tour", "shopping"] },
+    { category: "people", keywords: ["met", "friend", "guide", "family", "locals"] },
+    { category: "expenses", keywords: ["paid", "cost", "spent", "budget", "ticket"] },
+    { category: "weather", keywords: ["rain", "sunny", "cloudy", "windy", "weather", "hot", "cold"] },
+  ];
+
+  const lines = transcript
+    .split(/\n|[.!?。！？]/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const items = [];
+  for (const line of lines) {
+    const lowered = line.toLowerCase();
+    const matched = keywordGroups.find((group) =>
+      group.keywords.some((kw) => lowered.includes(kw))
+    );
+    items.push({
+      category: matched ? matched.category : "notes",
+      detail: line,
+    });
+  }
+
+  return items;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -1018,6 +1079,138 @@ if (
             success: true,
             key,
             fileUrl: `${publicBase}/${encodeURIComponent(key)}`,
+          },
+          200
+        );
+      } catch (e) {
+        return json({ error: e?.message || "Server error" }, 500);
+      }
+    }
+
+    if (request.method === "POST" && url.pathname === "/journal/entries") {
+      try {
+        await ensureTravelJournalTables(env);
+
+        const contentType = request.headers.get("Content-Type") || "";
+        let title = "";
+        let transcript = "";
+        let rawText = "";
+        let audioFile = null;
+        let sourceType = "text";
+
+        if (contentType.includes("multipart/form-data")) {
+          const form = await request.formData();
+          title = typeof form.get("title") === "string" ? form.get("title").toString().trim() : "";
+          transcript = typeof form.get("transcript") === "string" ? form.get("transcript").toString().trim() : "";
+          rawText = typeof form.get("text") === "string" ? form.get("text").toString().trim() : "";
+          const audioValue = form.get("audio");
+          audioFile = audioValue && typeof audioValue !== "string" ? audioValue : null;
+
+          if (audioFile) {
+            sourceType = "audio";
+          }
+        } else {
+          const body = await request.json();
+          title = typeof body?.title === "string" ? body.title.trim() : "";
+          transcript = typeof body?.transcript === "string" ? body.transcript.trim() : "";
+          rawText = typeof body?.text === "string" ? body.text.trim() : "";
+        }
+
+        let transcriptionError = "";
+        if (!transcript && audioFile) {
+          try {
+            const tx = await transcribeAudioIfPossible(env, audioFile);
+            transcript = tx.transcript;
+            if (!transcript && tx.error) {
+              transcriptionError = tx.error;
+            }
+          } catch (e) {
+            transcriptionError = e?.message || "Audio transcription failed";
+          }
+        }
+
+        const finalTranscript = (transcript || rawText).trim();
+        if (!finalTranscript) {
+          return json({ error: transcriptionError || "Missing transcript/text" }, 400);
+        }
+
+        const categories = categorizeTranscript(finalTranscript);
+        const createdAt = new Date().toISOString();
+
+        const inserted = await env.DB.prepare(
+          "INSERT INTO travel_journal_entries (title, source_type, transcript, raw_text, created_at) VALUES (?, ?, ?, ?, ?)"
+        )
+          .bind(title || null, sourceType, finalTranscript, rawText || null, createdAt)
+          .run();
+
+        const entryId = inserted?.meta?.last_row_id;
+        if (!entryId) {
+          return json({ error: "Failed to save entry" }, 500);
+        }
+
+        if (categories.length > 0) {
+          const categoryStatements = categories.map((item) =>
+            env.DB.prepare(
+              "INSERT INTO travel_journal_categories (entry_id, category, detail) VALUES (?, ?, ?)"
+            ).bind(entryId, item.category, item.detail)
+          );
+          await env.DB.batch(categoryStatements);
+        }
+
+        return json(
+          {
+            success: true,
+            entry: {
+              id: entryId,
+              title: title || null,
+              source_type: sourceType,
+              transcript: finalTranscript,
+              created_at: createdAt,
+            },
+            categories,
+            transcription_error: transcriptionError || null,
+          },
+          200
+        );
+      } catch (e) {
+        return json({ error: e?.message || "Server error" }, 500);
+      }
+    }
+
+    if (request.method === "GET" && url.pathname === "/journal/entries") {
+      try {
+        await ensureTravelJournalTables(env);
+        const { results } = await env.DB.prepare(
+          "SELECT id, title, source_type, transcript, raw_text, created_at FROM travel_journal_entries ORDER BY id DESC"
+        ).all();
+
+        const entries = results || [];
+        if (entries.length === 0) {
+          return json({ success: true, entries: [] }, 200);
+        }
+
+        const ids = entries.map((row) => row.id);
+        const placeholders = ids.map(() => "?").join(",");
+        const categoryRows = await env.DB.prepare(
+          `SELECT entry_id, category, detail FROM travel_journal_categories WHERE entry_id IN (${placeholders}) ORDER BY id ASC`
+        )
+          .bind(...ids)
+          .all();
+
+        const categoriesByEntry = new Map();
+        for (const row of categoryRows.results || []) {
+          const list = categoriesByEntry.get(row.entry_id) || [];
+          list.push({ category: row.category, detail: row.detail });
+          categoriesByEntry.set(row.entry_id, list);
+        }
+
+        return json(
+          {
+            success: true,
+            entries: entries.map((entry) => ({
+              ...entry,
+              categories: categoriesByEntry.get(entry.id) || [],
+            })),
           },
           200
         );
